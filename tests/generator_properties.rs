@@ -108,3 +108,14 @@ proptest! {
         check_invariants(&graph, n, max_delay)?;
     }
 }
+
+#[test]
+fn scale_free_accepts_a_seed_without_growth() {
+    let graph = generate_scale_free(2, 2, 1, 1, 0.0).unwrap();
+    assert_eq!(graph.neuron_count(), 2);
+    let edges: Vec<_> = (0..2)
+        .flat_map(|source| graph.outgoing_synapses(source))
+        .map(|synapse| (synapse.source, synapse.target))
+        .collect();
+    assert_eq!(edges, [(0, 1), (1, 0)]);
+}
