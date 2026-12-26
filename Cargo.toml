@@ -56,6 +56,8 @@ sha2 = { version = "0.10", default-features = false }
 libm = { version = "0.2", optional = true }
 
 [dev-dependencies]
+# 1.7 supports the Rust 1.85 MSRV and provides a fixed test RNG seed.
+proptest = { version = "=1.7.0", default-features = false, features = ["std"] }
 serde_json = "1.0"
 # Non-JSON serde format for checkpoint resume tests (LIM-1223). Dev-only;
 # the published crate still depends solely on `serde`. `bincode` 1.x is
