@@ -215,6 +215,13 @@ fn boolean_overflow_rejects_the_entire_tick() {
         let before = postcard::to_stdvec(&mesh).unwrap();
         assert!(mesh.propagate(&spikes).is_err());
         assert_eq!(postcard::to_stdvec(&mesh).unwrap(), before);
+
+        // Retrying with just one arrival must not reuse the failed sum.
+        let mut currents = mesh.propagate(&[false, true, false]).unwrap();
+        for _ in 0..delay {
+            currents = mesh.propagate(&[false; 3]).unwrap();
+        }
+        assert_eq!(currents, [0.0, 0.0, f32::MAX]);
     }
 }
 
