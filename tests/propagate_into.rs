@@ -188,6 +188,14 @@ fn rejected_boolean_input_is_fully_atomic() {
     assert!((arrived[1] - 1.0).abs() < EPS);
 }
 
+fn assert_boolean_overflow_is_atomic(mesh: &mut SynapticMesh, spikes: &[bool; 3]) {
+    let before = postcard::to_stdvec(mesh).unwrap();
+    let mut output = [42.0; 3];
+    assert!(mesh.propagate_into(spikes, &mut output).is_err());
+    assert_eq!(output, [42.0; 3]);
+    assert_eq!(postcard::to_stdvec(mesh).unwrap(), before);
+}
+
 #[test]
 fn boolean_overflow_rejects_the_entire_tick() {
     for delay in [0, 2] {
@@ -201,12 +209,10 @@ fn boolean_overflow_rejects_the_entire_tick() {
         )
         .unwrap();
         let mut mesh = SynapticMesh::new(graph);
-        let before = postcard::to_stdvec(&mesh).unwrap();
-        let mut output = [42.0; 3];
         let spikes = [true, true, false];
-        assert!(mesh.propagate_into(&spikes, &mut output).is_err());
-        assert_eq!(output, [42.0; 3]);
-        assert_eq!(postcard::to_stdvec(&mesh).unwrap(), before);
+        assert_boolean_overflow_is_atomic(&mut mesh, &spikes);
+
+        let before = postcard::to_stdvec(&mesh).unwrap();
         assert!(mesh.propagate(&spikes).is_err());
         assert_eq!(postcard::to_stdvec(&mesh).unwrap(), before);
     }
@@ -226,14 +232,7 @@ fn boolean_overflow_against_queued_current_preserves_delivery_order() {
     .unwrap();
     let mut mesh = SynapticMesh::new(graph);
     assert_eq!(mesh.propagate(&[true, false, false]).unwrap(), [0.0; 3]);
-    let before = postcard::to_stdvec(&mesh).unwrap();
-    let mut output = [42.0; 3];
-    assert!(
-        mesh.propagate_into(&[false, true, false], &mut output)
-            .is_err()
-    );
-    assert_eq!(output, [42.0; 3]);
-    assert_eq!(postcard::to_stdvec(&mesh).unwrap(), before);
+    assert_boolean_overflow_is_atomic(&mut mesh, &[false, true, false]);
     assert_eq!(mesh.propagate(&[false; 3]).unwrap(), [0.0, 0.25, 0.0]);
     assert_eq!(mesh.propagate(&[false; 3]).unwrap(), [0.0, 0.0, -f32::MAX]);
 }

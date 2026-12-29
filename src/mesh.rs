@@ -309,7 +309,15 @@ impl SynapticMesh {
         require_len(source_spikes.len(), n, "propagate_into source_spikes")?;
         require_len(output.len(), n, "propagate_into output")?;
 
-        self.preflight_boolean(source_spikes)?;
+        self.active_edges.clear();
+        let rows = self.graph.row_ptr();
+        for (src, &fired) in source_spikes.iter().enumerate() {
+            if fired {
+                self.active_edges.extend(rows[src]..rows[src + 1]);
+            }
+        }
+        self.preflight_boolean()?;
+
         let targets = self.graph.targets();
         let delays = self.graph.delays_slice();
         let weights = self.graph.weights();
@@ -324,16 +332,8 @@ impl SynapticMesh {
         Ok(())
     }
 
-    /// Stage active edges for replay only if every addition is finite.
-    fn preflight_boolean(&mut self, source_spikes: &[bool]) -> Result<()> {
-        self.active_edges.clear();
-        let rows = self.graph.row_ptr();
-        for (src, &fired) in source_spikes.iter().enumerate() {
-            if fired {
-                self.active_edges.extend(rows[src]..rows[src + 1]);
-            }
-        }
-
+    /// Order active edges for replay, discarding them if any addition overflows.
+    fn preflight_boolean(&mut self) -> Result<()> {
         // Different (target, delay) pairs address independent ring cells.
         // Break ties by CSR index: regrouping the weights before adding the
         // queued current would change f32 rounding and even overflow behavior.
