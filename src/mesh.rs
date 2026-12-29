@@ -27,7 +27,7 @@
 //! mesh.propagate_into(&spikes, &mut currents).unwrap();
 //! ```
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use serde::de::{Deserializer, Error as DeError};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,12 @@ pub struct SynapticMesh {
     /// allocate on the success path after `new`.
     #[serde(skip)]
     pending_scratch: Vec<(usize, usize, f32)>,
+    /// Dense index of each CSR edge's (target, delay) pair.
+    #[serde(skip)]
+    edge_cells: Vec<usize>,
+    /// One running sum per distinct pair, empty between calls.
+    #[serde(skip)]
+    boolean_totals: Vec<Option<f32>>,
 }
 
 #[derive(Deserialize)]
@@ -165,11 +171,25 @@ impl SynapticMesh {
 
     fn from_parts(graph: SynapticGraph, delay_buffer: SpikeDelayBuffer, tick: u64) -> Self {
         let pending_scratch = Vec::with_capacity(graph.synapse_count());
+        // Index once, including on restore. A pair always names one ring
+        // cell within a tick, even as the ring wraps between ticks.
+        let mut cells = BTreeMap::new();
+        let edge_cells = graph
+            .targets()
+            .iter()
+            .zip(graph.delays_slice())
+            .map(|(&target, &delay)| {
+                let next = cells.len();
+                *cells.entry((target, delay)).or_insert(next)
+            })
+            .collect();
         Self {
             graph,
             delay_buffer,
             tick,
             pending_scratch,
+            edge_cells,
+            boolean_totals: vec![None; cells.len()],
         }
     }
 
@@ -203,7 +223,9 @@ impl SynapticMesh {
     ///
     /// [`with_max_delay`]: Self::with_max_delay
     /// [`SynapticGraph::from_descriptors`]: crate::topology::SynapticGraph::from_descriptors
-    /// 3. Currents arriving at the same neuron on the same tick are summed.
+    /// 3. Currents arriving at the same neuron on the same tick are added
+    ///    to queued current in source and outgoing-edge order. A non-finite
+    ///    sum rejects the whole call without advancing time or changing the queue.
     /// 4. Propagation is **one hop**: received current never becomes a spike
     ///    by itself. You own the neuron model — threshold the returned
     ///    currents and feed the result into the next call to build a
@@ -272,8 +294,8 @@ impl SynapticMesh {
     /// # Error atomicity
     ///
     /// If this method returns `Err`, the mesh tick, delay buffers, and
-    /// `output` are left unchanged. Length mismatches are rejected before any
-    /// mutation.
+    /// `output` are left unchanged. Length mismatches and non-finite sums
+    /// (including future deliveries) are rejected before the first injection.
     ///
     /// ```rust
     /// use synaptic_wiring::mesh::SynapticMesh;
@@ -302,14 +324,36 @@ impl SynapticMesh {
         require_len(source_spikes.len(), n, "propagate_into source_spikes")?;
         require_len(output.len(), n, "propagate_into output")?;
 
-        for (src, &fired) in source_spikes.iter().enumerate() {
-            if !fired {
-                continue;
+        let rows = self.graph.row_ptr();
+        let active_edges = source_spikes
+            .iter()
+            .enumerate()
+            .filter_map(|(src, &fired)| fired.then_some(src))
+            .flat_map(|src| rows[src]..rows[src + 1]);
+        let targets = self.graph.targets();
+        let delays = self.graph.delays_slice();
+        let weights = self.graph.weights();
+
+        // Start each sum at its queued value and add in CSR order. Summing
+        // new weights separately would change rounding and overflow behavior.
+        for i in active_edges.clone() {
+            let target = targets[i] as usize;
+            let delay = usize::from(delays[i]);
+            let total = self.boolean_totals[self.edge_cells[i]]
+                .get_or_insert_with(|| self.delay_buffer.scheduled_current(target, delay));
+            *total += weights[i];
+            if !total.is_finite() {
+                self.boolean_totals.fill(None);
+                return Err(MeshError::InvalidConfig(format!(
+                    "propagate would produce a non-finite delay-buffer total for target {target} at delay {delay}"
+                )));
             }
-            for (target, weight, delay, _polarity) in self.graph.outgoing(src) {
-                self.delay_buffer
-                    .inject(target as usize, weight, delay as usize);
-            }
+        }
+
+        for i in active_edges {
+            self.boolean_totals[self.edge_cells[i]] = None;
+            self.delay_buffer
+                .inject(targets[i] as usize, weights[i], usize::from(delays[i]));
         }
 
         self.delay_buffer.drain_current_tick_into(output)?;
@@ -497,6 +541,7 @@ impl SynapticMesh {
     pub fn reset(&mut self) {
         self.delay_buffer.reset();
         self.pending_scratch.clear();
+        self.boolean_totals.fill(None);
         self.tick = 0;
     }
 
@@ -1201,6 +1246,8 @@ mod tests {
         let mesh = SynapticMesh::new(two_neuron_delay_graph(0));
         let value = serde_json::to_value(&mesh).unwrap();
         assert!(value.get("pending_scratch").is_none());
+        assert!(value.get("edge_cells").is_none());
+        assert!(value.get("boolean_totals").is_none());
         let restored: SynapticMesh = serde_json::from_value(value).unwrap();
         assert_eq!(restored.neuron_count(), 2);
         assert_eq!(restored.tick(), 0);

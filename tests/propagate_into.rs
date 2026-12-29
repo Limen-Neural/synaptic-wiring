@@ -13,6 +13,9 @@ use synaptic_wiring::topology::{
 };
 use synaptic_wiring::types::{Polarity, SynapseDescriptor};
 
+#[path = "propagate_into/boolean_overflow.rs"]
+mod boolean_overflow;
+
 const EPS: f32 = 1e-6;
 
 fn descriptor(

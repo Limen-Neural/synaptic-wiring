@@ -29,9 +29,8 @@ fn reuse_path_is_allocation_free_after_new() {
     for tick in 0..16 {
         spikes.fill(false);
         activations.fill(0.0);
-        if tick == 0 {
-            // Dense first tick: every source is active so graded scratch
-            // fills to its reserved synapse_count capacity.
+        if tick == 0 || tick == 9 {
+            // Exercise every edge both on first use and after a full ring wrap.
             spikes.fill(true);
             activations.fill(0.4);
             activations[0] = -0.3;
