@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `SynapticMesh::propagate` and `SynapticMesh::propagate_into` now return an error
+  if adding a synaptic weight would make a queued current non-finite, including
+  currents scheduled for future delivery. On this error, pending deliveries,
+  tick counters, and any caller-provided output buffer stay unchanged. Callers
+  that assumed propagation with finite weights always succeeds must handle the
+  error and adjust weights or spike inputs before retrying.
+
 ## [0.5.0] - 2026-11-24
 
 ### Migrating from 0.3.x
