@@ -324,12 +324,12 @@ impl SynapticMesh {
         require_len(source_spikes.len(), n, "propagate_into source_spikes")?;
         require_len(output.len(), n, "propagate_into output")?;
 
-        let active_edges = self
-            .graph
-            .row_ptr()
-            .windows(2)
-            .zip(source_spikes)
-            .flat_map(|(row, &fired)| if fired { row[0]..row[1] } else { 0..0 });
+        let rows = self.graph.row_ptr();
+        let active_edges = source_spikes
+            .iter()
+            .enumerate()
+            .filter_map(|(src, &fired)| fired.then_some(src))
+            .flat_map(|src| rows[src]..rows[src + 1]);
         let targets = self.graph.targets();
         let delays = self.graph.delays_slice();
         let weights = self.graph.weights();
