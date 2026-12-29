@@ -189,6 +189,80 @@ fn rejected_boolean_input_is_fully_atomic() {
 }
 
 #[test]
+fn boolean_overflow_rejects_the_entire_tick() {
+    for delay in [0, 2] {
+        let graph = SynapticGraph::from_descriptors(
+            3,
+            &[
+                descriptor(0, 1, 0.5, 1, Polarity::Excitatory),
+                descriptor(0, 2, f32::MAX, delay, Polarity::Excitatory),
+                descriptor(1, 2, f32::MAX, delay, Polarity::Excitatory),
+            ],
+        )
+        .unwrap();
+        let mut mesh = SynapticMesh::new(graph);
+        let before = postcard::to_stdvec(&mesh).unwrap();
+        let mut output = [42.0; 3];
+        let spikes = [true, true, false];
+        assert!(mesh.propagate_into(&spikes, &mut output).is_err());
+        assert_eq!(output, [42.0; 3]);
+        assert_eq!(postcard::to_stdvec(&mesh).unwrap(), before);
+        assert!(mesh.propagate(&spikes).is_err());
+        assert_eq!(postcard::to_stdvec(&mesh).unwrap(), before);
+    }
+}
+
+#[test]
+fn boolean_overflow_against_queued_current_preserves_delivery_order() {
+    let graph = SynapticGraph::from_descriptors(
+        3,
+        &[
+            descriptor(0, 1, 0.25, 1, Polarity::Excitatory),
+            descriptor(0, 2, f32::MAX, 2, Polarity::Inhibitory),
+            descriptor(1, 1, 0.5, 0, Polarity::Excitatory),
+            descriptor(1, 2, f32::MAX, 1, Polarity::Inhibitory),
+        ],
+    )
+    .unwrap();
+    let mut mesh = SynapticMesh::new(graph);
+    assert_eq!(mesh.propagate(&[true, false, false]).unwrap(), [0.0; 3]);
+    let before = postcard::to_stdvec(&mesh).unwrap();
+    let mut output = [42.0; 3];
+    assert!(
+        mesh.propagate_into(&[false, true, false], &mut output)
+            .is_err()
+    );
+    assert_eq!(output, [42.0; 3]);
+    assert_eq!(postcard::to_stdvec(&mesh).unwrap(), before);
+    assert_eq!(mesh.propagate(&[false; 3]).unwrap(), [0.0, 0.25, 0.0]);
+    assert_eq!(mesh.propagate(&[false; 3]).unwrap(), [0.0, 0.0, -f32::MAX]);
+}
+
+#[test]
+fn boolean_arrivals_add_to_queued_current_in_edge_order() {
+    let graph = SynapticGraph::from_descriptors(
+        3,
+        &[
+            descriptor(0, 2, f32::MAX, 1, Polarity::Excitatory),
+            descriptor(1, 2, f32::MAX, 0, Polarity::Inhibitory),
+            descriptor(1, 2, 1.0, 0, Polarity::Excitatory),
+            descriptor(1, 2, 0.5, 1, Polarity::Excitatory),
+        ],
+    )
+    .unwrap();
+    let mut mesh = SynapticMesh::new(graph);
+    mesh.propagate(&[true, false, false]).unwrap();
+    let checkpoint = postcard::to_stdvec(&mesh).unwrap();
+    let mut restored: SynapticMesh = postcard::from_bytes(&checkpoint).unwrap();
+    // (MAX - MAX) + 1 = 1, but MAX + (-MAX + 1) rounds to zero.
+    assert_eq!(
+        restored.propagate(&[false, true, false]).unwrap(),
+        [0.0, 0.0, 1.0]
+    );
+    assert_eq!(restored.propagate(&[false; 3]).unwrap(), [0.0, 0.0, 0.5]);
+}
+
+#[test]
 fn rejected_graded_input_is_fully_atomic() {
     let graph = SynapticGraph::from_descriptors(
         3,
