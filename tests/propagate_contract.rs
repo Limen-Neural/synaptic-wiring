@@ -75,29 +75,19 @@ fn fixture() -> SynapticMesh {
         (1, 3, 0.40, 1, Polarity::Excitatory),
         (2, 3, 0.60, 1, Polarity::Inhibitory),
     ]
-    .map(|(source, target, weight, delay, polarity)| {
-        descriptor(source, target, weight, delay, polarity)
-    });
+    .map(
+        |(source, target, weight, delay, polarity)| SynapseDescriptor {
+            source,
+            target,
+            weight,
+            delay,
+            polarity,
+        },
+    );
 
     let graph = SynapticGraph::from_descriptors(N, &descriptors)
         .expect("fixture descriptors are in bounds");
     SynapticMesh::new(graph)
-}
-
-fn descriptor(
-    source: u32,
-    target: u32,
-    weight: f32,
-    delay: u16,
-    polarity: Polarity,
-) -> SynapseDescriptor {
-    SynapseDescriptor {
-        source,
-        target,
-        weight,
-        delay,
-        polarity,
-    }
 }
 
 /// Spike vector with exactly the listed neurons firing.
@@ -335,6 +325,13 @@ impl AbsoluteQueue {
             Input::Boolean(spikes) => spikes.map(|fired| if fired { 1.0 } else { 0.0 }),
             Input::Graded(activations) => activations,
         };
+        let expected = self.step(descriptors, activations);
+        assert_eq!(actual, expected, "tick {tick}, input {input:?}");
+        assert_eq!(mesh.tick(), self.tick, "tick after {input:?}");
+    }
+
+    fn step(&mut self, descriptors: &[SynapseDescriptor], activations: [f32; N]) -> [f32; N] {
+        let tick = self.tick;
         for descriptor in descriptors {
             let activation = activations[descriptor.source as usize];
             if activation == 0.0 {
@@ -351,33 +348,61 @@ impl AbsoluteQueue {
         }
 
         let mut expected = [0.0; N];
-        if let Some(arrivals) = self.pending.remove(&tick) {
-            for (target, current) in arrivals {
-                expected[target] += current;
-            }
+        for (target, current) in self.pending.remove(&tick).unwrap_or_default() {
+            expected[target] += current;
         }
-        assert_eq!(actual, expected, "tick {tick}, input {input:?}");
         self.tick += 1;
-        assert_eq!(mesh.tick(), self.tick, "tick after {input:?}");
+        expected
     }
 }
+
+const MIXED_DELIVERY_DESCRIPTORS: [SynapseDescriptor; 5] = [
+    SynapseDescriptor {
+        source: 0,
+        target: 1,
+        weight: 0.75,
+        delay: 0,
+        polarity: Polarity::Excitatory,
+    },
+    SynapseDescriptor {
+        source: 0,
+        target: 3,
+        weight: 0.5,
+        delay: 3,
+        polarity: Polarity::Excitatory,
+    },
+    SynapseDescriptor {
+        source: 1,
+        target: 2,
+        weight: 0.5,
+        delay: 1,
+        polarity: Polarity::Excitatory,
+    },
+    SynapseDescriptor {
+        source: 1,
+        target: 3,
+        weight: 0.25,
+        delay: 2,
+        polarity: Polarity::Excitatory,
+    },
+    SynapseDescriptor {
+        source: 2,
+        target: 3,
+        weight: 0.75,
+        delay: 1,
+        polarity: Polarity::Inhibitory,
+    },
+];
 
 #[test]
 fn mixed_delivery_matches_absolute_queue_across_wrap_and_reset() {
     use Input::{Boolean, Graded};
-    use Polarity::{Excitatory, Inhibitory};
 
-    // The products and sums below are exactly representable in f32.
-    let descriptors = [
-        descriptor(0, 1, 0.75, 0, Excitatory),
-        descriptor(0, 3, 0.5, 3, Excitatory),
-        descriptor(1, 2, 0.5, 1, Excitatory),
-        descriptor(1, 3, 0.25, 2, Excitatory),
-        descriptor(2, 3, 0.75, 1, Inhibitory),
-    ];
+    let descriptors = MIXED_DELIVERY_DESCRIPTORS;
     let graph = SynapticGraph::from_descriptors(N, &descriptors).unwrap();
     let mut mesh = SynapticMesh::new(graph);
     let mut reference = AbsoluteQueue::default();
+    // The products and sums below are exactly representable in f32.
     let sequence = [
         Boolean([true, false, false, false]),
         Graded([0.0, 1.0, 0.0, 0.0]),
@@ -427,9 +452,27 @@ fn boolean_overflow_against_queued_graded_current_preserves_delivery() {
     use Polarity::Excitatory;
 
     let descriptors = [
-        descriptor(0, 3, f32::MAX, 3, Excitatory),
-        descriptor(1, 2, 0.25, 0, Excitatory),
-        descriptor(1, 3, f32::MAX, 2, Excitatory),
+        SynapseDescriptor {
+            source: 0,
+            target: 3,
+            weight: f32::MAX,
+            delay: 3,
+            polarity: Excitatory,
+        },
+        SynapseDescriptor {
+            source: 1,
+            target: 2,
+            weight: 0.25,
+            delay: 0,
+            polarity: Excitatory,
+        },
+        SynapseDescriptor {
+            source: 1,
+            target: 3,
+            weight: f32::MAX,
+            delay: 2,
+            polarity: Excitatory,
+        },
     ];
     let graph = SynapticGraph::from_descriptors(N, &descriptors).unwrap();
     let mut mesh = SynapticMesh::new(graph);
