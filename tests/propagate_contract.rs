@@ -47,6 +47,9 @@
 //!                    exc
 //! ```
 
+use std::collections::BTreeMap;
+
+use synaptic_wiring::MeshError;
 use synaptic_wiring::mesh::SynapticMesh;
 use synaptic_wiring::topology::SynapticGraph;
 use synaptic_wiring::types::{Polarity, SynapseDescriptor};
@@ -288,4 +291,216 @@ fn propagate_into_matches_allocating_on_fixture() {
         assert_eq!(allocated.as_slice(), output.as_slice());
         assert_eq!(alloc.tick(), reuse.tick());
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Boolean([bool; N]),
+    Graded([f32; N]),
+}
+
+/// Keeps individual deliveries by absolute tick and sums them on receipt.
+/// The reference reads descriptors directly and has no CSR or ring slots.
+#[derive(Default)]
+struct AbsoluteQueue {
+    tick: u64,
+    pending: BTreeMap<u64, Vec<(usize, f32)>>,
+}
+
+impl AbsoluteQueue {
+    fn check_step(
+        &mut self,
+        mesh: &mut SynapticMesh,
+        descriptors: &[SynapseDescriptor],
+        input: Input,
+    ) {
+        let tick = self.tick;
+        assert_eq!(mesh.tick(), tick, "tick before {input:?}");
+        let actual = match input {
+            Input::Boolean(spikes) => mesh.propagate(&spikes).unwrap(),
+            Input::Graded(activations) => mesh.propagate_graded(&activations).unwrap(),
+        };
+
+        let activations = match input {
+            Input::Boolean(spikes) => spikes.map(|fired| if fired { 1.0 } else { 0.0 }),
+            Input::Graded(activations) => activations,
+        };
+        let expected = self.step(descriptors, activations);
+        assert_eq!(actual, expected, "tick {tick}, input {input:?}");
+        assert_eq!(mesh.tick(), self.tick, "tick after {input:?}");
+    }
+
+    fn step(&mut self, descriptors: &[SynapseDescriptor], activations: [f32; N]) -> [f32; N] {
+        let tick = self.tick;
+        for descriptor in descriptors {
+            let activation = activations[descriptor.source as usize];
+            if activation == 0.0 {
+                continue;
+            }
+            let weight = match descriptor.polarity {
+                Polarity::Excitatory => descriptor.weight,
+                Polarity::Inhibitory => -descriptor.weight,
+            };
+            self.pending
+                .entry(tick + u64::from(descriptor.delay))
+                .or_default()
+                .push((descriptor.target as usize, weight * activation));
+        }
+
+        let mut expected = [0.0; N];
+        for (target, current) in self.pending.remove(&tick).unwrap_or_default() {
+            expected[target] += current;
+        }
+        self.tick += 1;
+        expected
+    }
+}
+
+const MIXED_DELIVERY_DESCRIPTORS: [SynapseDescriptor; 5] = [
+    SynapseDescriptor {
+        source: 0,
+        target: 1,
+        weight: 0.75,
+        delay: 0,
+        polarity: Polarity::Excitatory,
+    },
+    SynapseDescriptor {
+        source: 0,
+        target: 3,
+        weight: 0.5,
+        delay: 3,
+        polarity: Polarity::Excitatory,
+    },
+    SynapseDescriptor {
+        source: 1,
+        target: 2,
+        weight: 0.5,
+        delay: 1,
+        polarity: Polarity::Excitatory,
+    },
+    SynapseDescriptor {
+        source: 1,
+        target: 3,
+        weight: 0.25,
+        delay: 2,
+        polarity: Polarity::Excitatory,
+    },
+    SynapseDescriptor {
+        source: 2,
+        target: 3,
+        weight: 0.75,
+        delay: 1,
+        polarity: Polarity::Inhibitory,
+    },
+];
+
+#[test]
+fn mixed_delivery_matches_absolute_queue_across_wrap_and_reset() {
+    use Input::{Boolean, Graded};
+
+    let descriptors = MIXED_DELIVERY_DESCRIPTORS;
+    let graph = SynapticGraph::from_descriptors(N, &descriptors).unwrap();
+    let mut mesh = SynapticMesh::new(graph);
+    let mut reference = AbsoluteQueue::default();
+    // The products and sums below are exactly representable in f32.
+    let sequence = [
+        Boolean([true, false, false, false]),
+        Graded([0.0, 1.0, 0.0, 0.0]),
+        Boolean([false, false, true, false]),
+        // The first three inputs cancel at neuron 3 on tick 3. The negative
+        // activations here send both signs across the four-slot ring wrap.
+        Graded([-0.25, 0.0, -0.5, 0.0]),
+        Boolean([true, true, false, false]),
+        Graded([0.0, 0.0, 0.5, 0.0]),
+        // Neuron 3 receives the nonzero sum of three arrivals on tick 6.
+        Boolean([true, false, false, false]),
+        Graded([0.5, -0.5, 0.0, 0.0]),
+    ];
+    let idle = [Boolean([false; N]), Graded([0.0; N])].repeat(2);
+
+    for input in sequence[..4].iter().copied() {
+        reference.check_step(&mut mesh, &descriptors, input);
+    }
+    // Resume at the wrap while deliveries from the graded input are pending.
+    let checkpoint = serde_json::to_string(&mesh).unwrap();
+    mesh = serde_json::from_str(&checkpoint).unwrap();
+    for input in sequence[4..].iter().copied() {
+        reference.check_step(&mut mesh, &descriptors, input);
+    }
+
+    assert_eq!(
+        reference.pending.keys().copied().collect::<Vec<_>>(),
+        [8, 9, 10]
+    );
+    mesh.reset();
+    reference = AbsoluteQueue::default();
+    // Sweep every slot for stale deliveries, then replay and drain the sequence.
+    for input in idle
+        .iter()
+        .copied()
+        .chain(sequence)
+        .chain(idle.iter().copied())
+    {
+        reference.check_step(&mut mesh, &descriptors, input);
+    }
+    assert!(reference.pending.is_empty());
+}
+
+#[test]
+fn boolean_overflow_against_queued_graded_current_preserves_delivery() {
+    use Input::{Boolean, Graded};
+    use Polarity::Excitatory;
+
+    let descriptors = [
+        SynapseDescriptor {
+            source: 0,
+            target: 3,
+            weight: f32::MAX,
+            delay: 3,
+            polarity: Excitatory,
+        },
+        SynapseDescriptor {
+            source: 1,
+            target: 2,
+            weight: 0.25,
+            delay: 0,
+            polarity: Excitatory,
+        },
+        SynapseDescriptor {
+            source: 1,
+            target: 3,
+            weight: f32::MAX,
+            delay: 2,
+            polarity: Excitatory,
+        },
+    ];
+    let graph = SynapticGraph::from_descriptors(N, &descriptors).unwrap();
+    let mut mesh = SynapticMesh::new(graph);
+    let mut reference = AbsoluteQueue::default();
+    reference.check_step(&mut mesh, &descriptors, Graded([1.0, 0.0, 0.0, 0.0]));
+
+    // Both large currents are finite on their own and due at tick 3.
+    let before = postcard::to_stdvec(&mesh).unwrap();
+    let mut output = [42.0; N];
+    let error = mesh
+        .propagate_into(&[false, true, false, false], &mut output)
+        .unwrap_err();
+    assert!(
+        matches!(&error, MeshError::InvalidConfig(message) if message.contains("non-finite delay-buffer total")),
+        "unexpected error: {error}"
+    );
+    assert_eq!(output, [42.0; N]);
+    assert_eq!(postcard::to_stdvec(&mesh).unwrap(), before);
+
+    // Retry the same tick with idle input and fire the rejected source later.
+    for input in [
+        Boolean([false; N]),
+        Graded([0.0; N]),
+        Boolean([false, true, false, false]),
+        Graded([0.0; N]),
+        Boolean([false; N]),
+    ] {
+        reference.check_step(&mut mesh, &descriptors, input);
+    }
+    assert!(reference.pending.is_empty());
 }
