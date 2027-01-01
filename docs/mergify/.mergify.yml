@@ -1,0 +1,13 @@
+# Inactive LIM-362 example. Keep it under docs so it cannot replace the live queue.
+# Before activation, replace the contradictory conditions with verified CI and
+# review requirements for the current head in a separately reviewed change.
+merge_queue:
+  max_parallel_checks: 1
+queue_rules:
+  - name: squash
+    merge_method: squash
+    batch_size: 1
+    max_checks_retries: 0
+    queue_conditions:
+      - base = main
+      - base != main
